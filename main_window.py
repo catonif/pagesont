@@ -14,7 +14,7 @@ import unicodedata
 import uuid
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal, QEvent
+from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QSignalBlocker
 from PyQt6.QtGui import QAction, QIcon, QTextCharFormat, QColor, QGuiApplication, QShortcut, QKeySequence, QIntValidator
 from PyQt6.QtWidgets import (
     QMainWindow, QSplitter, QTreeView, QWidget, QVBoxLayout,
@@ -1065,13 +1065,18 @@ class MainWindow(QMainWindow):
         """User clicked in the tree → select corresponding item in the view."""
         indexes = selected.indexes()
         if not indexes:
+            self.page_view._clear_selection()
+            self.properties.show_nothing()
             return
         data_obj = indexes[0].data(DATA_ROLE)
         if data_obj is None:
             self.properties.show_nothing()
             return
         self._current_obj = data_obj
-        self.page_view._selected_attr = None   # tree selection always prefers coords
+        # Tree selection prefers the line outline (coords) over its baseline.
+        self.page_view._selected_attr = (
+            "region" if isinstance(data_obj, PageRegion) else "coords"
+        )
         self._select_in_view(data_obj)
         self._show_handles_for(data_obj)
         self._show_properties(data_obj)
@@ -1086,7 +1091,6 @@ class MainWindow(QMainWindow):
         self._current_obj = data_obj
         self._select_in_tree(data_obj)
         self._select_in_view(data_obj)
-        self._show_handles_for(data_obj)
         self._show_properties(data_obj)
         if self._mode == "text" and isinstance(data_obj, PageTextLine):
             self.page_view.show_line_highlight(data_obj)
@@ -1185,6 +1189,7 @@ class MainWindow(QMainWindow):
             target = region.lines[idx - 1 if idx > 0 else 0]
         else:
             target = region
+        self._current_obj = target
         self._select_in_view(target)
         self._show_properties(target)
         self.statusBar().showMessage("Line deleted.", 3000)
@@ -1297,7 +1302,9 @@ class MainWindow(QMainWindow):
             is_baseline = getattr(item, 'points_attr', None) == "baseline"
             if is_baseline == sel_baseline:
                 self.page_view._show_handles(item)
-                break
+                return
+        # No matching item: never leave handles behind for a stale selection.
+        self.page_view._remove_handles()
 
     def _refresh_tree_labels(self):
         """Update tree item texts without rebuilding the tree structure."""
@@ -1324,20 +1331,36 @@ class MainWindow(QMainWindow):
                 item.setSelected(is_target and sel_baseline)
             else:
                 item.setSelected(is_target and not sel_baseline)
+        # Keep handles in lockstep with the red outline on every path.
+        self._show_handles_for(data_obj)
 
     def _select_in_tree(self, data_obj):
-        """Set the tree's current index to the item matching *data_obj*."""
+        """
+        Set the tree's current index to the item matching *data_obj*.
+
+        Signals are blocked so this programmatic sync from the view cannot
+        re-enter _on_tree_selection (which resets _selected_attr and would
+        change which item is actually selected).
+        """
         model = self.tree_model
+        target = None
         for row in range(model.rowCount()):
             region_item = model.item(row)
             if region_item.data(DATA_ROLE) is data_obj:
-                self.tree_view.setCurrentIndex(region_item.index())
-                return
+                target = region_item.index()
+                break
             for child_row in range(region_item.rowCount()):
                 line_item = region_item.child(child_row)
                 if line_item.data(DATA_ROLE) is data_obj:
-                    self.tree_view.setCurrentIndex(line_item.index())
-                    return
+                    target = line_item.index()
+                    break
+            if target is not None:
+                break
+        if target is None:
+            return
+        blocker = QSignalBlocker(self.tree_view.selectionModel())
+        self.tree_view.setCurrentIndex(target)
+        del blocker
 
     def _show_properties(self, data_obj):
         """Show the appropriate property form for *data_obj*."""

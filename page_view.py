@@ -793,6 +793,101 @@ class PageView(QGraphicsView):
             self.handle_released.emit(data_obj)
 
     # -----------------------------------------------------------------------
+    # Selection helpers
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _point_segment_distance(px, py, ax, ay, bx, by):
+        """Shortest distance from (px, py) to the segment (ax, ay)-(bx, by)."""
+        abx, aby = bx - ax, by - ay
+        apx, apy = px - ax, py - ay
+        denom = abx * abx + aby * aby
+        if denom == 0:
+            return ((px - ax) ** 2 + (py - ay) ** 2) ** 0.5
+        t = max(0.0, min(1.0, (apx * abx + apy * aby) / denom))
+        cx, cy = ax + t * abx, ay + t * aby
+        return ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
+
+    def _distance_to_item(self, item, scene_pos):
+        """Distance (in scene units) from *scene_pos* to the item's outline."""
+        pts = item.points_list()
+        if len(pts) < 2:
+            return float("inf")
+        closed = isinstance(item, RegionItem) or getattr(item, "points_attr", None) == "coords"
+        x, y = scene_pos.x(), scene_pos.y()
+        best = float("inf")
+        count = len(pts) if closed else len(pts) - 1
+        for i in range(count):
+            ax, ay = pts[i]
+            bx, by = pts[(i + 1) % len(pts)]
+            dist = self._point_segment_distance(x, y, ax, ay, bx, by)
+            if dist < best:
+                best = dist
+        return best
+
+    def _hit_test_annotation(self, scene_pos):
+        """
+        Return the annotation/region item nearest to *scene_pos*, or None.
+
+        This is done independently of Qt's hit-testing so that non-interactive
+        overlays (line-number labels) and imprecise touch input can never steal
+        a click from the item the user meant to select.
+        """
+        scale = self.transform().m11() or 1.0
+        tolerance = max(4.0, 6.0 / scale)
+        best_item = None
+        best_dist = tolerance
+        for item in reversed(self._annotation_items):
+            rect = item.boundingRect().adjusted(
+                -tolerance, -tolerance, tolerance, tolerance
+            )
+            if not rect.contains(scene_pos):
+                continue
+            dist = self._distance_to_item(item, scene_pos)
+            if dist < best_dist:
+                best_dist = dist
+                best_item = item
+        return best_item
+
+    @staticmethod
+    def _item_data_obj(item):
+        """Return the model object an annotation/region item represents."""
+        if isinstance(item, RegionItem):
+            return item.region
+        return getattr(item, "data_obj", None)
+
+    @staticmethod
+    def _item_attr(item):
+        """Return the selection attribute ("coords", "baseline" or "region")."""
+        if isinstance(item, RegionItem):
+            return "region"
+        return getattr(item, "points_attr", None)
+
+    def _apply_selection(self, item):
+        """
+        Select *item* fully: red outline, vertex handles, and properties panel.
+
+        Selection is applied in one place so the visual outline, the handles
+        and the panel can never disagree about what is selected.
+        """
+        self._remove_handles()
+        for other in self._annotation_items:
+            other.setSelected(other is item)
+        self._selected_attr = self._item_attr(item)
+        self._selected_obj = self._item_data_obj(item)
+        self._show_handles(item)
+        self.selection_changed.emit(self._selected_obj)
+
+    def _clear_selection(self):
+        """Deselect everything and notify listeners."""
+        self._remove_handles()
+        for item in self._annotation_items:
+            item.setSelected(False)
+        self._selected_obj = None
+        self._selected_attr = None
+        self.selection_changed.emit(None)
+
+    # -----------------------------------------------------------------------
     # Mouse interaction
     # -----------------------------------------------------------------------
 
@@ -838,63 +933,42 @@ class PageView(QGraphicsView):
                 self._delete_vertex(item)
             return
 
-        # --- Left-click on vertex handle: select/drag ---
+        # --- Left-click on vertex handle: drag ---
         if isinstance(item, VertexHandle):
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
             super().mousePressEvent(event)
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
             return
 
-        # --- Click on annotation / region item: select, possibly add vertex ---
-        if isinstance(item, (AnnotationItem, RegionItem)):
-            added = False
-            # Click on an already-selected item's border adds a new vertex
-            if item.isSelected():
-                pts = item.points_list()
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        # --- Find the annotation/region the user is aiming at ---
+        # Do not rely on itemAt(): overlays such as line-number labels can sit
+        # on top of the item and swallow the click.
+        target = self._hit_test_annotation(scene_pos)
+        if target is not None:
+            fully_selected = (
+                target.isSelected()
+                and self._item_data_obj(target) is self._selected_obj
+                and self._item_attr(target) == self._selected_attr
+            )
+            if fully_selected:
+                # Click on an already-selected item's border adds a new vertex.
+                pts = target.points_list()
                 idx = self._find_closest_segment(pts, scene_pos)
                 pts.insert(idx, (scene_pos.x(), scene_pos.y()))
-                item.setPath(points_to_path(pts))
-                added = True
-                self._remove_handles()
-                pts = item.points_list()
-                for i in range(len(pts)):
-                    self._make_handle(pts, i, item)
-            self.setDragMode(QGraphicsView.DragMode.NoDrag)
-            super().mousePressEvent(event)
-            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-            if added:
-                return
-        else:
-            # Click on empty background: deselect everything
-            self._remove_handles()
-            for it in self._annotation_items:
-                it.setSelected(False)
-            super().mousePressEvent(event)
-            self._selected_obj = None
-            self.selection_changed.emit(None)
+                target.setPath(points_to_path(pts))
+                self._show_handles(target)
+            else:
+                self._apply_selection(target)
+            event.accept()
             return
 
-        # After selection: determine which item was picked and show handles
-        first = self.scene().selectedItems()[0] if self.scene().selectedItems() else None
-        if first is None:
-            self._remove_handles()
-            self._selected_obj = None
-            self.selection_changed.emit(None)
-            return
-
-        data_obj = None
-        if isinstance(first, RegionItem):
-            data_obj = first.region
-            self._selected_attr = "region"
-            self._show_handles(first)
-        elif isinstance(first, AnnotationItem):
-            data_obj = first.data_obj
-            self._selected_attr = first.points_attr
-            self._show_handles(first)
-        else:
-            self._remove_handles()
-        self._selected_obj = data_obj
-        self.selection_changed.emit(data_obj)
+        # --- Click on empty background: deselect everything ---
+        self._clear_selection()
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         """
