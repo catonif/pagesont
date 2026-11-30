@@ -266,6 +266,7 @@ class PageView(QGraphicsView):
         self._text_highlight_item = None
         self._all_lines = []          # flattened list of all PageTextLines
         self._press_pos = None        # for text-mode click-detection
+        self._pending_click = None    # [scene_pos, press_vp, last_vp, moved] click vs drag
         self._selected_attr = None    # "coords", "baseline", or "region" — tracks last-clicked attr type
         self._selected_obj = None     # currently selected data_obj (region or line), or None
         self.edit_mode = "segmentation"
@@ -320,6 +321,9 @@ class PageView(QGraphicsView):
         lbl.setZValue(15)
         lbl.setPos(x, y)
         lbl.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        # Labels are display-only: never let them swallow clicks meant for the
+        # line / vertex handle underneath them.
+        lbl.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self._scene.addItem(lbl)
         labels_list.append(lbl)
 
@@ -845,16 +849,20 @@ class PageView(QGraphicsView):
                 best = dist
         return best
 
+    def _hit_tolerance(self):
+        """Click tolerance around an outline, in scene units (≈6 screen px)."""
+        scale = self.transform().m11() or 1.0
+        return max(4.0, 6.0 / scale)
+
     def _hit_test_annotation(self, scene_pos):
         """
-        Return the annotation/region item nearest to *scene_pos*, or None.
+        Return the annotation/region outline nearest to *scene_pos*, or None.
 
         This is done independently of Qt's hit-testing so that non-interactive
         overlays (line-number labels) and imprecise touch input can never steal
         a click from the item the user meant to select.
         """
-        scale = self.transform().m11() or 1.0
-        tolerance = max(4.0, 6.0 / scale)
+        tolerance = self._hit_tolerance()
         best_item = None
         best_dist = tolerance
         for item in reversed(self._annotation_items):
@@ -869,6 +877,60 @@ class PageView(QGraphicsView):
                 best_item = item
         return best_item
 
+    def _hit_test_handle(self, view_pos):
+        """
+        Return the topmost vertex handle under *view_pos*, or None.
+
+        Uses the view's item stack so overlays (labels) above a handle cannot
+        hide it.
+        """
+        for item in self.items(view_pos):
+            if isinstance(item, VertexHandle):
+                return item
+        return None
+
+    @staticmethod
+    def _point_in_polygon(pts, scene_pos):
+        """Ray-casting point-in-polygon test (polygon may repeat its first point)."""
+        if len(pts) < 3:
+            return False
+        x, y = scene_pos.x(), scene_pos.y()
+        inside = False
+        j = len(pts) - 1
+        for i in range(len(pts)):
+            xi, yi = pts[i]
+            xj, yj = pts[j]
+            if (yi > y) != (yj > y):
+                x_cross = (xj - xi) * (y - yi) / (yj - yi) + xi
+                if x < x_cross:
+                    inside = not inside
+            j = i
+        return inside
+
+    def _hit_test_line_interior(self, scene_pos):
+        """Return the topmost line-coords item whose polygon contains *scene_pos*."""
+        for item in reversed(self._annotation_items):
+            if isinstance(item, RegionItem):
+                continue
+            if getattr(item, "points_attr", None) != "coords":
+                continue
+            if not item.boundingRect().contains(scene_pos):
+                continue
+            if self._point_in_polygon(item.points_list(), scene_pos):
+                return item
+        return None
+
+    def _hit_test_region_interior(self, scene_pos):
+        """Return the topmost region item whose polygon contains *scene_pos*."""
+        for item in reversed(self._annotation_items):
+            if not isinstance(item, RegionItem):
+                continue
+            if not item.boundingRect().contains(scene_pos):
+                continue
+            if self._point_in_polygon(item.points_list(), scene_pos):
+                return item
+        return None
+
     @staticmethod
     def _item_data_obj(item):
         """Return the model object an annotation/region item represents."""
@@ -882,6 +944,16 @@ class PageView(QGraphicsView):
         if isinstance(item, RegionItem):
             return "region"
         return getattr(item, "points_attr", None)
+
+    def _selected_item(self):
+        """Return the annotation/region item that is currently selected, or None."""
+        if self._selected_obj is None:
+            return None
+        for item in self._annotation_items:
+            if (self._item_data_obj(item) is self._selected_obj
+                    and self._item_attr(item) == self._selected_attr):
+                return item
+        return None
 
     def _apply_selection(self, item):
         """
@@ -906,6 +978,34 @@ class PageView(QGraphicsView):
         self._selected_obj = None
         self._selected_attr = None
         self.selection_changed.emit(None)
+
+    def _apply_click_selection(self, scene_pos):
+        """
+        Apply click-precedence rules 3–6 at *scene_pos*.
+
+        Only called for a simple click (press and release without dragging);
+        a drag is treated as panning and leaves the selection untouched.
+        """
+        # Rule 3: on the outline of any (non-selected) item → select it.
+        target = self._hit_test_annotation(scene_pos)
+        if target is not None:
+            self._apply_selection(target)
+            return
+
+        # Rule 4: inside a line polygon → select that line.
+        line_item = self._hit_test_line_interior(scene_pos)
+        if line_item is not None:
+            self._apply_selection(line_item)
+            return
+
+        # Rule 5: inside a region polygon → select that region.
+        region_item = self._hit_test_region_interior(scene_pos)
+        if region_item is not None:
+            self._apply_selection(region_item)
+            return
+
+        # Rule 6: nothing hit → deselect everything.
+        self._clear_selection()
 
     # -----------------------------------------------------------------------
     # Mouse interaction
@@ -939,22 +1039,22 @@ class PageView(QGraphicsView):
                     self._finish_draw_baseline()
             return
 
-        item = self.itemAt(event.pos())
-
         # --- Text mode: click-detection for nearest line ---
         if self.edit_mode == "text":
             self._press_pos = event.pos()
             super().mousePressEvent(event)
             return
 
+        handle = self._hit_test_handle(event.pos())
+
         # --- Right-click or alt+left-click on vertex = delete ---
         if (event.button() == Qt.MouseButton.RightButton) or (event.modifiers() & Qt.KeyboardModifier.AltModifier):
-            if isinstance(item, VertexHandle):
-                self._delete_vertex(item)
+            if handle is not None:
+                self._delete_vertex(handle)
             return
 
-        # --- Left-click on vertex handle: drag ---
-        if isinstance(item, VertexHandle):
+        # --- Rule 1: a click inside a handle grabs that handle ---
+        if handle is not None:
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
             super().mousePressEvent(event)
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -964,35 +1064,55 @@ class PageView(QGraphicsView):
             super().mousePressEvent(event)
             return
 
-        # --- Find the annotation/region the user is aiming at ---
-        # Do not rely on itemAt(): overlays such as line-number labels can sit
-        # on top of the item and swallow the click.
+        selected_item = self._selected_item()
+
+        # --- Rule 2: a press on the selected item's outline adds a vertex and
+        # grabs its new handle, so the same press can drag it. When two
+        # outlines are within tolerance, the nearest one wins (ties go to the
+        # selected item because it is checked by identity here). ---
         target = self._hit_test_annotation(scene_pos)
-        if target is not None:
-            fully_selected = (
-                target.isSelected()
-                and self._item_data_obj(target) is self._selected_obj
-                and self._item_attr(target) == self._selected_attr
-            )
-            if fully_selected:
-                # Click on an already-selected item's border adds a new vertex.
-                pts = target.points_list()
-                idx = self._find_closest_segment(pts, scene_pos)
-                pts.insert(idx, (scene_pos.x(), scene_pos.y()))
-                target.setPath(points_to_path(pts))
-                self._show_handles(target)
-            else:
-                self._apply_selection(target)
-            event.accept()
+        if target is not None and target is selected_item:
+            pts = selected_item.points_list()
+            idx = self._find_closest_segment(pts, scene_pos)
+            pts.insert(idx, (scene_pos.x(), scene_pos.y()))
+            selected_item.setPath(points_to_path(pts))
+            self._show_handles(selected_item)
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            super().mousePressEvent(event)
+            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
             return
 
-        # --- Click on empty background: deselect everything ---
-        self._clear_selection()
-        super().mousePressEvent(event)
+        # --- Rules 3–6 are simple-click actions only. Remember the press and
+        # pan manually while the button is held; the decision is deferred to
+        # mouseReleaseEvent, which applies the rules only if the pointer did
+        # not move. ---
+        self._pending_click = [scene_pos, event.pos(), event.pos(), False]
+        self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        """Pan manually for a pending rules-3–6 press (never selects while dragging)."""
+        if (self._pending_click is not None
+                and event.buttons() & Qt.MouseButton.LeftButton):
+            delta = event.pos() - self._pending_click[2]
+            self._pending_click[2] = event.pos()
+            if (event.pos() - self._pending_click[1]).manhattanLength() >= 5:
+                self._pending_click[3] = True
+            if delta.x():
+                hbar = self.horizontalScrollBar()
+                hbar.setValue(hbar.value() - delta.x())
+            if delta.y():
+                vbar = self.verticalScrollBar()
+                vbar.setValue(vbar.value() - delta.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         """
         In text mode: detect short clicks (no drag) and find the nearest line.
+        In segmentation mode: rules 3–6 fire only for simple clicks; a drag
+        that started outside a handle / selected outline is just a pan.
         Always restore arrow cursor.
         """
         if self.edit_mode == "text" and self._press_pos is not None:
@@ -1006,5 +1126,15 @@ class PageView(QGraphicsView):
                 super().mouseReleaseEvent(event)
                 self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
                 return
+
+        if self._pending_click is not None:
+            scene_pos, _press_view_pos, _last_view_pos, moved = self._pending_click
+            self._pending_click = None
+            if not moved:
+                self._apply_click_selection(scene_pos)
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+            event.accept()
+            return
+
         super().mouseReleaseEvent(event)
         self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
