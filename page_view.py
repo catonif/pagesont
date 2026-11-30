@@ -32,7 +32,7 @@ BRUSH_HIGHLIGHT = QBrush(QColor(0, 120, 255, 60))     # text-mode line highlight
 PEN_HIGHLIGHT = QPen(QColor(0, 120, 255), 2)
 HANDLE_BRUSH = QBrush(QColor("white"))
 HANDLE_PEN = QPen(QColor("red"), 2)
-HANDLE_SIZE = 8
+HANDLE_SIZE = 8          # default vertex-handle size, in screen pixels
 
 
 # ---------------------------------------------------------------------------
@@ -87,11 +87,13 @@ class VertexHandle(QGraphicsEllipseItem):
     *on_release*  — callback fired when the mouse button is released.
     *closed*      — if True, first and last points are kept in sync
                     (for closed polygons — coords/regions, not baselines).
+    *size*        — diameter in screen pixels (handles ignore view transforms).
     """
-    def __init__(self, points_list, idx, path_item, on_release=None, closed=False):
-        # Centred rectangle of HANDLE_SIZE × HANDLE_SIZE
-        super().__init__(-HANDLE_SIZE // 2, -HANDLE_SIZE // 2,
-                         HANDLE_SIZE, HANDLE_SIZE)
+    def __init__(self, points_list, idx, path_item, on_release=None, closed=False,
+                 size=HANDLE_SIZE):
+        # Centred rectangle of size × size, in screen pixels
+        half = size / 2.0
+        super().__init__(-half, -half, size, size)
         self.points_list = points_list
         self.idx = idx
         self.path_item = path_item
@@ -100,6 +102,9 @@ class VertexHandle(QGraphicsEllipseItem):
 
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
+        # Keep the handle the same size on screen regardless of the image
+        # resolution or zoom level (the position stays anchored to the vertex).
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
         self.setBrush(HANDLE_BRUSH)
         self.setPen(HANDLE_PEN)
         self.setZValue(10)
@@ -264,6 +269,7 @@ class PageView(QGraphicsView):
         self._selected_attr = None    # "coords", "baseline", or "region" — tracks last-clicked attr type
         self._selected_obj = None     # currently selected data_obj (region or line), or None
         self.edit_mode = "segmentation"
+        self.handle_size = HANDLE_SIZE  # on-screen size of vertex handles / draw dots
 
         # Two-phase line drawing state (segmentation mode only)
         self._drawing_line = False
@@ -445,9 +451,20 @@ class PageView(QGraphicsView):
         closed = hasattr(path_item, 'region') or getattr(path_item, 'points_attr', None) == "coords"
         handle = VertexHandle(pts, idx, path_item,
                               on_release=self._on_handle_release,
-                              closed=closed)
+                              closed=closed,
+                              size=self.handle_size)
         self._scene.addItem(handle)
         self._vertex_handles.append(handle)
+
+    def set_handle_size(self, size):
+        """Set the on-screen size of vertex handles / drawing dots (screen px)."""
+        size = max(2, int(size))
+        if size == self.handle_size:
+            return
+        self.handle_size = size
+        # Refresh handles that are currently visible so the change applies at once
+        if self._vertex_handles:
+            self._show_handles(self._vertex_handles[0].path_item)
 
     def _show_handles(self, annotation_item):
         """Remove old handles and create new ones for all vertices of *annotation_item*."""
@@ -525,11 +542,14 @@ class PageView(QGraphicsView):
         self._draw_handles = []
 
     def _make_draw_dot(self, pt, brush, z):
-        h = QGraphicsEllipseItem(-4, -4, 8, 8)
+        size = self.handle_size
+        half = size / 2.0
+        h = QGraphicsEllipseItem(-half, -half, size, size)
         h.setPos(*pt)
         h.setBrush(brush)
         h.setPen(QPen(QColor("red"), 2))
         h.setZValue(z)
+        h.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
         self._scene.addItem(h)
         self._draw_handles.append(h)
 

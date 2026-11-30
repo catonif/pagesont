@@ -634,6 +634,12 @@ class SettingsDialog(QDialog):
         )
         self.simplify_on_open_check.setChecked(prefs.simplify_on_open)
 
+        self.handle_size_spin = QSpinBox()
+        self.handle_size_spin.setRange(4, 40)
+        self.handle_size_spin.setSingleStep(1)
+        self.handle_size_spin.setSuffix(" px")
+        self.handle_size_spin.setValue(prefs.handle_size)
+
         self.folder_edit = QLineEdit(prefs.save_text_folder)
         self.folder_edit.setPlaceholderText("Ctrl+T exports plain text here")
 
@@ -646,6 +652,7 @@ class SettingsDialog(QDialog):
         seg_form = QFormLayout()
         seg_form.addRow("Polygon simplify threshold:", self.tolerance_spin)
         seg_form.addRow("", self.simplify_on_open_check)
+        seg_form.addRow("Vertex handle / dot size:", self.handle_size_spin)
 
         text_header = QLabel("<b>Check text options</b>")
         text_form = QFormLayout()
@@ -682,6 +689,7 @@ class SettingsDialog(QDialog):
             separator=self.prefs.separator,
             sequences=self.prefs.sequences,
             save_text_folder=self.folder_edit.text().strip(),
+            handle_size=self.handle_size_spin.value(),
         )
 
 
@@ -716,6 +724,7 @@ class MainWindow(QMainWindow):
         self.properties.font_size = self.prefs.font_size
         self.properties.simplify_tolerance = self.prefs.simplify_tolerance
         self.properties.hide_duplicate_textedit = self.prefs.hide_duplicate_textedit
+        self.page_view.set_handle_size(self.prefs.handle_size)
         # self.properties.normalisation = self.prefs.normalisation
         self.properties.prefs = self.prefs
         if self._mode == "text":

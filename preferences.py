@@ -23,6 +23,7 @@ class Preferences:
     separator: str = ""
     sequences: list = None
     save_text_folder: str = ""
+    handle_size: int = 8
 
 
 def config_path(cwd=None):
