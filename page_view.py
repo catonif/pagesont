@@ -11,7 +11,7 @@ Provides:
   - Text-mode click-to-select-nearest-line
 """
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QPoint, pyqtSignal
 from PyQt6.QtGui import QPixmap, QColor, QPen, QBrush, QPainterPath, QPainterPathStroker, QPainter
 from PyQt6.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsPathItem,
@@ -331,6 +331,8 @@ class PageView(QGraphicsView):
         self._all_lines = []          # flattened list of all PageTextLines
         self._press_pos = None        # for text-mode click-detection
         self._pending_click = None    # [scene_pos, press_vp, last_vp, moved] click vs drag
+        self._delete_gesture = None   # "alt" / "right" while sweeping vertices to delete
+        self._delete_last_vp = None   # last view position of a delete sweep
         self._selected_attr = None    # "coords", "baseline", or "region" — tracks last-clicked attr type
         self._selected_obj = None     # currently selected data_obj (region or line), or None
         self.edit_mode = "segmentation"
@@ -904,6 +906,21 @@ class PageView(QGraphicsView):
         if data_obj:
             self.handle_released.emit(data_obj)
 
+    def _delete_vertices_along(self, start_vp, end_vp):
+        """Delete every vertex handle the cursor passes over between two points."""
+        if start_vp is None:
+            start_vp = end_vp
+        dx = end_vp.x() - start_vp.x()
+        dy = end_vp.y() - start_vp.y()
+        # Sample every few screen pixels so a fast sweep cannot skip a vertex.
+        steps = max(1, max(abs(dx), abs(dy)) // 4)
+        for i in range(1, steps + 1):
+            pos = QPoint(round(start_vp.x() + dx * i / steps),
+                         round(start_vp.y() + dy * i / steps))
+            handle = self._hit_test_handle(pos)
+            if handle is not None:
+                self._delete_vertex(handle)
+
     # -----------------------------------------------------------------------
     # Selection helpers
     # -----------------------------------------------------------------------
@@ -1109,6 +1126,10 @@ class PageView(QGraphicsView):
 
         scene_pos = self.mapToScene(event.pos())
 
+        # A new press always starts a fresh delete/pan gesture.
+        self._delete_gesture = None
+        self._delete_last_vp = None
+
         # --- Phase 1: two-phase line drawing ---
         if self._drawing_line:
             if event.button() == Qt.MouseButton.LeftButton:
@@ -1135,10 +1156,18 @@ class PageView(QGraphicsView):
 
         handle = self._hit_test_handle(event.pos())
 
-        # --- Right-click or alt+left-click on vertex = delete ---
-        if (event.button() == Qt.MouseButton.RightButton) or (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+        # --- Right-drag or Alt+left-drag deletes the vertices it passes over.
+        # A plain click still deletes just the vertex under the cursor.
+        is_right = event.button() == Qt.MouseButton.RightButton
+        is_alt_left = (event.button() == Qt.MouseButton.LeftButton
+                       and bool(event.modifiers() & Qt.KeyboardModifier.AltModifier))
+        if is_right or is_alt_left:
+            self._delete_gesture = "right" if is_right else "alt"
+            self._delete_last_vp = event.pos()
             if handle is not None:
                 self._delete_vertex(handle)
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+            event.accept()
             return
 
         # --- Rule 1: a click inside a handle grabs that handle ---
@@ -1180,6 +1209,27 @@ class PageView(QGraphicsView):
 
     def mouseMoveEvent(self, event):
         """Pan manually for a pending rules-3–6 press (never selects while dragging)."""
+        if self._delete_gesture is not None:
+            buttons = event.buttons()
+            if not (buttons & (Qt.MouseButton.LeftButton
+                               | Qt.MouseButton.RightButton)):
+                # The release was lost (e.g. outside the viewport); stop sweeping.
+                self._delete_gesture = None
+                self._delete_last_vp = None
+                self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+            else:
+                active = (
+                    (self._delete_gesture == "right"
+                     and bool(buttons & Qt.MouseButton.RightButton))
+                    or (self._delete_gesture == "alt"
+                        and bool(buttons & Qt.MouseButton.LeftButton)
+                        and bool(event.modifiers() & Qt.KeyboardModifier.AltModifier))
+                )
+                if active:
+                    self._delete_vertices_along(self._delete_last_vp, event.pos())
+                self._delete_last_vp = event.pos()
+                event.accept()
+                return
         if (self._pending_click is not None
                 and event.buttons() & Qt.MouseButton.LeftButton):
             delta = event.pos() - self._pending_click[2]
@@ -1214,6 +1264,13 @@ class PageView(QGraphicsView):
                 super().mouseReleaseEvent(event)
                 self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
                 return
+
+        if self._delete_gesture is not None:
+            self._delete_gesture = None
+            self._delete_last_vp = None
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+            event.accept()
+            return
 
         if self._pending_click is not None:
             scene_pos, _press_view_pos, _last_view_pos, moved = self._pending_click
