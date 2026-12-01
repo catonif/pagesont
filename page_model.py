@@ -248,6 +248,14 @@ class PageRegion:
         self.lines.insert(index, line)
         return True
 
+    def change_region_of_line(self, line, other_region):
+        if line not in self.lines:
+            return False
+        if other_region == self:
+            return False
+        other_region.lines.append(line)
+        self.lines.remove(line)
+        return True
 
 class PageDocument:
     """

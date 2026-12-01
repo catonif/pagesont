@@ -70,6 +70,8 @@ BTN_TEXT_MOVEREGIONUP = "Move up (Ctrl+Shift+Up)"
 BTN_TEXT_MOVEREGIONDOWN = "Move down (Ctrl+Shift+Down)"
 BTN_ICON_MOVETO = QIcon(str(ICON_DIR / "low_priority.svg"))
 BTN_TEXT_MOVETO = "Move to index (Ctrl+G)"
+BTN_ICON_CHANGEREGION = QIcon(str(ICON_DIR / "move_down.svg"))
+BTN_TEXT_CHANGEREGION = "Change region (Ctrl+Shift+G)"
 BTN_ICON_DELETELINE = QIcon(str(ICON_DIR / "delete_forever.svg"))
 BTN_TEXT_DELETELINE = "Delete line (Ctrl+K)"
 BTN_ICON_DELETEREGION = BTN_ICON_DELETELINE
@@ -101,6 +103,7 @@ class PropertiesPanel(QWidget):
     move_line_requested = pyqtSignal(object, str)
     move_region_requested = pyqtSignal(object, str)
     move_to_index_requested = pyqtSignal(object, str)
+    change_region_index_requested = pyqtSignal(object, str)
     delete_line_requested = pyqtSignal(object)
     delete_region_requested = pyqtSignal(object)
     new_line_requested = pyqtSignal(object)
@@ -559,7 +562,7 @@ class PropertiesPanel(QWidget):
         move_to_layout = QHBoxLayout(move_to_widget)
         move_to_layout.setContentsMargins(0, 0, 0, 0)
         self.move_to_edit = QLineEdit()
-        self.move_to_edit.setPlaceholderText("Index")
+        self.move_to_edit.setPlaceholderText("Line index")
         self.move_to_edit.setValidator(QIntValidator(1, 99999))
         self.move_to_edit.returnPressed.connect(
             lambda: self.move_to_index_requested.emit(line, self.move_to_edit.text()))
@@ -570,6 +573,22 @@ class PropertiesPanel(QWidget):
             BTN_ICON_MOVETO
         ))
         self.buttons_layout.addWidget(move_to_widget)
+
+        change_region_widget = QWidget()
+        change_region_layout = QHBoxLayout(change_region_widget)
+        change_region_layout.setContentsMargins(0, 0, 0, 0)
+        self.change_region_edit = QLineEdit()
+        self.change_region_edit.setPlaceholderText("Region index")
+        self.change_region_edit.setValidator(QIntValidator(1, 99999))
+        self.change_region_edit.returnPressed.connect(
+            lambda: self.change_region_index_requested.emit(line, self.change_region_edit.text()))
+        change_region_layout.addWidget(self.change_region_edit)
+        change_region_layout.addWidget(create_button(
+            lambda: self.change_region_index_requested.emit(line, self.change_region_edit.text()),
+            BTN_TEXT_CHANGEREGION,
+            BTN_ICON_CHANGEREGION
+        ))
+        self.buttons_layout.addWidget(change_region_widget)
 
         self.buttons_layout.addWidget(create_button(
             lambda: self.delete_line_requested.emit(line),
@@ -815,6 +834,7 @@ class MainWindow(QMainWindow):
         build_shortcut("Ctrl+Shift+K", self._on_delete_region_shortcut)
         build_shortcut("Ctrl+M", self._on_merge_line_shortcut)
         build_shortcut("Ctrl+G", self._on_goto_line_shortcut)
+        build_shortcut("Ctrl+Shift+G", self._on_changeregion_line_shortcut)
 
     def _on_tab_shortcut(self, forward):
         if not self.page_view._drawing_line:
@@ -847,15 +867,22 @@ class MainWindow(QMainWindow):
         if isinstance(line, PageTextLine):
             self._on_merge_line(line)
 
-    def _on_goto_line_shortcut(self):
-        """Ctrl+G: focus the move-to-index field so the target can be typed."""
+    def _set_focus_on_field(self, field):
         line = self.page_view._selected_obj
         if not isinstance(line, PageTextLine):
             self.statusBar().showMessage("Select a line first.", 3000)
             return
         self._show_properties(line)
-        self.properties.move_to_edit.setFocus()
-        self.properties.move_to_edit.selectAll()
+        field.setFocus()
+        field.selectAll()
+
+    def _on_goto_line_shortcut(self):
+        """Ctrl+G: focus the move-to-index field so the target can be typed."""
+        self._set_focus_on_field(self.properties.move_to_edit)
+
+    def _on_changeregion_line_shortcut(self):
+        """Ctrl+Shift+G: focus the change region field so the target can be typed."""
+        self._set_focus_on_field(self.properties.change_region_edit)
 
     @property
     def mode(self):
@@ -945,6 +972,7 @@ class MainWindow(QMainWindow):
         self.properties.move_line_requested.connect(lambda line, direction: self._on_move_line(line, direction))
         self.properties.move_region_requested.connect(lambda region, direction: self._on_move_region(region, direction))
         self.properties.move_to_index_requested.connect(lambda line, index: self._on_move_line_to(line, index))
+        self.properties.change_region_index_requested.connect(lambda line, index: self._on_change_region(line, index))
         self.properties.delete_line_requested.connect(self._on_delete_line)
         self.properties.delete_region_requested.connect(self._on_delete_region)
         self.properties.new_line_requested.connect(self._on_new_line_requested)
@@ -1100,14 +1128,14 @@ class MainWindow(QMainWindow):
         """Rebuild the QStandardItemModel from the current document."""
         self.tree_model.clear()
 
-        for region in self.doc.regions:
-            region_item = QStandardItem(self._region_label(region))
+        for region_idx, region in enumerate(self.doc.regions, 1):
+            region_item = QStandardItem(self._region_label(region, region_idx))
             region_item.setData(region, DATA_ROLE)
             region_item.setEditable(False)
             self.tree_model.appendRow(region_item)
 
-            for i, line in enumerate(region.lines, 1):
-                line_item = QStandardItem(self._line_label(line, i))
+            for line_idx, line in enumerate(region.lines, 1):
+                line_item = QStandardItem(self._line_label(line, line_idx))
                 line_item.setData(line, DATA_ROLE)
                 line_item.setEditable(False)
                 region_item.appendRow(line_item)
@@ -1115,8 +1143,8 @@ class MainWindow(QMainWindow):
         self.tree_view.expandAll()
 
     @staticmethod
-    def _region_label(r):
-        return f"Region [{r.id[:8]}…]"
+    def _region_label(r, idx):
+        return f"Region {idx} [{r.id[:8]}…]"
 
     @staticmethod
     def _line_label(l, idx):
@@ -1234,6 +1262,25 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Line moved to index {index}.", 3000)
         else:
             self.statusBar().showMessage("Line already at that index.", 3000)
+
+    def _on_change_region(self, line, index_text):
+        region = self._region_for_line(line, self.doc.regions)
+        if region is None:
+            return
+        try:
+            index = int(index_text)
+        except (TypeError, ValueError):
+            self.statusBar().showMessage("Enter a valid line number.", 3000)
+            return
+        if index < 1 or index > len(self.doc.regions):
+            self.statusBar().showMessage(f"Index out of range (1–{len(self.doc.regions)}).", 3000)
+            return
+        moved = region.change_region_of_line(line, self.doc.regions[index - 1])
+        if moved:
+            self._refresh_for(line)
+            self.statusBar().showMessage(f"Line moved to region at index {index}.", 3000)
+        else:
+            self.statusBar().showMessage("Line already in that region.", 3000)
 
     def _on_delete_line(self, line):
         region = self._region_for_line(line, self.doc.regions)
@@ -1412,7 +1459,7 @@ class MainWindow(QMainWindow):
             ri = model.item(row)
             r = ri.data(DATA_ROLE)
             if isinstance(r, PageRegion):
-                ri.setText(self._region_label(r))
+                ri.setText(self._region_label(r, row + 1))
             for cr in range(ri.rowCount()):
                 li = ri.child(cr)
                 l = li.data(DATA_ROLE)
