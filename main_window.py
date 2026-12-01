@@ -75,7 +75,9 @@ BTN_TEXT_CHANGEREGION = "Change region (Ctrl+Shift+G)"
 BTN_ICON_DELETELINE = QIcon(str(ICON_DIR / "delete_forever.svg"))
 BTN_TEXT_DELETELINE = "Delete line (Ctrl+K)"
 BTN_ICON_DELETEREGION = BTN_ICON_DELETELINE
-BTN_TEXT_DELETEREGION = "Delete region"
+BTN_TEXT_DELETEREGION = "Delete region (Ctrl+Shift+K)"
+BTN_ICON_CLEANREGIONS = QIcon(str(ICON_DIR / "mop.svg"))
+BTN_TEXT_CLEANREGIONS = "Delete all empty regions"
 
 # ======================================================================
 # PropertiesPanel — right-side sidebar
@@ -108,6 +110,7 @@ class PropertiesPanel(QWidget):
     delete_region_requested = pyqtSignal(object)
     new_line_requested = pyqtSignal(object)
     new_region_requested = pyqtSignal()
+    clean_regions_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -612,6 +615,12 @@ class PropertiesPanel(QWidget):
             BTN_TEXT_NEWREGION,
             BTN_ICON_NEWREGION
         ))
+        self.buttons_layout.addWidget(create_button(
+            lambda: self.clean_regions_requested.emit(),
+            BTN_TEXT_CLEANREGIONS,
+            BTN_ICON_CLEANREGIONS,
+            "QPushButton { color: red; }"
+        ))
 
     # ---- Property setters (called from form editing) -----------------------
 
@@ -977,6 +986,7 @@ class MainWindow(QMainWindow):
         self.properties.delete_region_requested.connect(self._on_delete_region)
         self.properties.new_line_requested.connect(self._on_new_line_requested)
         self.properties.new_region_requested.connect(self._on_new_region_requested)
+        self.properties.clean_regions_requested.connect(self._on_clean_regions_requested)
         self.page_view.line_drawn.connect(self._on_line_drawn)
         self.page_view.region_drawn.connect(self._on_region_drawn)
         self.page_view.clean_requested.connect(self._on_clean_requested)
@@ -1329,6 +1339,15 @@ class MainWindow(QMainWindow):
         """Enter drawing mode for a new text region (polygon only)."""
         self._current_obj = None
         self.page_view.start_drawing_region()
+
+    def _on_clean_regions_requested(self):
+        """Deletes all regions which contain no lines."""
+        cleaned = 0
+        for region in self.doc.regions:
+            if len(region.lines) == 0:
+                cleaned += 1
+                self._on_delete_region(region)
+        self.statusBar().showMessage(f"Deleted {cleaned} region{"s" if cleaned != 1 else ""}.", 3000)
 
     def _on_region_drawn(self, coords):
         """Callback from PageView when the user finishes drawing a new region."""
