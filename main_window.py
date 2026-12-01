@@ -10,12 +10,13 @@ Wires signals between the view, tree, and panel to keep them in sync.
 """
 
 import difflib
+import math
 import unicodedata
 import uuid
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QSignalBlocker
-from PyQt6.QtGui import QAction, QIcon, QTextCharFormat, QColor, QGuiApplication, QShortcut, QKeySequence, QIntValidator
+from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QSignalBlocker, QTimer
+from PyQt6.QtGui import QAction, QIcon, QTextCharFormat, QColor, QGuiApplication, QShortcut, QKeySequence, QIntValidator, QFontMetricsF, QTextDocument
 from PyQt6.QtWidgets import (
     QMainWindow, QSplitter, QTreeView, QWidget, QVBoxLayout,
     QFormLayout, QLabel, QLineEdit, QTextEdit, QPushButton,
@@ -242,6 +243,35 @@ class PropertiesPanel(QWidget):
         for entry in self._proofread_list:
             self._adjust_edit_height(entry["ocr"])
             self._adjust_edit_height(entry["corr"])
+
+    def proofread_content_width(self, extra_chars=2):
+        """
+        Return the viewport width needed to show every proofread line unwrapped.
+
+        The width covers the longest OCR and corrected-text line, plus a little
+        room for the caret and *extra_chars* characters — useful when the OCR
+        text is missing a character or two that still has to be typed in.
+        """
+        if not self._proofread_list:
+            return 0
+        needed = 0.0
+        char_width = 0.0
+        margin = 0.0
+        for entry in self._proofread_list:
+            for key in ("ocr", "corr"):
+                edit = entry[key]
+                metrics = QFontMetricsF(edit.font())
+                char_width = max(char_width, metrics.horizontalAdvance("0"))
+                margin = max(margin, edit.document().documentMargin() * 2)
+                # Lay the whole text out without wrapping; idealWidth then
+                # reports the width of its longest line.
+                probe = QTextDocument()
+                probe.setDefaultFont(edit.font())
+                probe.setDocumentMargin(0)
+                probe.setPlainText(edit.toPlainText())
+                probe.setTextWidth(-1)
+                needed = max(needed, probe.idealWidth())
+        return math.ceil(needed + margin + char_width * extra_chars + 4)
 
     def hide_proofread(self):
         self.stack.setCurrentIndex(0)
@@ -882,6 +912,7 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         """Three-panel layout: tree | image | properties."""
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter = splitter
 
         # Left: tree view
         self.tree_view = QTreeView()
@@ -900,6 +931,10 @@ class MainWindow(QMainWindow):
         fit_shortcut = QShortcut(QKeySequence("Ctrl+1"), self)
         fit_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         fit_shortcut.activated.connect(self._on_fit_width_shortcut)
+
+        fit_panel_shortcut = QShortcut(QKeySequence("Ctrl+2"), self)
+        fit_panel_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        fit_panel_shortcut.activated.connect(self._on_fit_panel_width_shortcut)
         splitter.addWidget(self.page_view)
 
         # Right: properties panel
@@ -1298,6 +1333,41 @@ class MainWindow(QMainWindow):
         if line is not None:
             self.page_view.show_line_highlight(line)
             self.page_view.center_on_line(line)
+
+    def _on_fit_panel_width_shortcut(self):
+        """Ctrl+2: fit the proofread panel to its content.
+
+        Resizes the splitter so the widest OCR / corrected-text line is shown
+        without wrapping, leaving room for a couple of extra characters in
+        case the OCR text is missing them.
+        """
+        if self._mode != "text":
+            return
+        entries = self.properties._proofread_list
+        if not entries:
+            self.statusBar().showMessage("No lines to fit.", 3000)
+            return
+
+        required = self.properties.proofread_content_width(extra_chars=2)
+        # The corrected-text field is always visible (the OCR box may be
+        # hidden when it duplicates it), so its viewport is the reliable one.
+        current = entries[0]["corr"].viewport().width()
+        if not required or abs(required - current) <= 2:
+            return
+
+        sizes = self.splitter.sizes()
+        tree_width = sizes[0]
+        total = sum(sizes)
+        panel_width = self.properties.width() + (required - current)
+        panel_width = max(panel_width, 240)
+        # Never squeeze the image view below a usable width.
+        panel_width = min(panel_width, max(240, total - tree_width - 120))
+        self.splitter.setSizes([tree_width,
+                                max(120, total - tree_width - panel_width),
+                                panel_width])
+        # The text edits reflow after the splitter applies the new widths.
+        QTimer.singleShot(0, self.properties.adjust_all_heights)
+        self.statusBar().showMessage("Proofread panel fitted to content.", 3000)
 
     def _on_view_resized(self):
         """On resize, do exactly what Ctrl+1 does: fit to width and, in text
