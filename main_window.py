@@ -866,22 +866,31 @@ class MainWindow(QMainWindow):
         if isinstance(line, PageTextLine):
             self._on_merge_line(line)
 
-    def _set_focus_on_field(self, field):
+    def _set_focus_on_field(self, field_attr):
+        """
+        Rebuild the selected line's form and focus one of its fields.
+
+        *field_attr* is the attribute name on the panel (e.g. "move_to_edit"):
+        the field is looked up after the form is rebuilt, because showing the
+        form replaces the old widgets.
+        """
         line = self.page_view._selected_obj
         if not isinstance(line, PageTextLine):
             self.statusBar().showMessage("Select a line first.", 3000)
             return
         self._show_properties(line)
-        field.setFocus()
-        field.selectAll()
+        field = getattr(self.properties, field_attr, None)
+        if field is not None:
+            field.setFocus()
+            field.selectAll()
 
     def _on_goto_line_shortcut(self):
         """Ctrl+G: focus the move-to-index field so the target can be typed."""
-        self._set_focus_on_field(self.properties.move_to_edit)
+        self._set_focus_on_field("move_to_edit")
 
     def _on_changeregion_line_shortcut(self):
         """Ctrl+Shift+G: focus the change region field so the target can be typed."""
-        self._set_focus_on_field(self.properties.change_region_edit)
+        self._set_focus_on_field("change_region_edit")
 
     @property
     def mode(self):
