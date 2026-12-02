@@ -25,7 +25,6 @@ class Preferences:
     save_text_folder: str = ""
     handle_size: int = 8
     line_width: float = 2.0
-    unselected_line_width: float = 1.0
 
 
 def config_path(cwd=None):
@@ -38,7 +37,6 @@ def load_preferences(cwd=None):
     """Load preferences from the cwd config file, falling back to defaults."""
     prefs = Preferences()
     path = config_path(cwd)
-    data = {}
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -47,11 +45,7 @@ def load_preferences(cwd=None):
             if key in valid:
                 setattr(prefs, key, value)
     except (FileNotFoundError, json.JSONDecodeError, TypeError, AttributeError):
-        data = {}
-    # Older configs only stored the selected-line thickness; default the
-    # unselected thickness to about half of it.
-    if "unselected_line_width" not in data:
-        prefs.unselected_line_width = prefs.line_width / 2
+        pass
     return prefs
 
 

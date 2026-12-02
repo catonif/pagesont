@@ -23,13 +23,12 @@ from PyQt6.QtWidgets import (
 # Visual style constants
 # ---------------------------------------------------------------------------
 
-# Default outline thickness, in screen pixels. Cosmetic pens keep this width
-# constant on screen regardless of image resolution or zoom level.
-LINE_WIDTH = 4.0              # selected outlines
-UNSELECTED_LINE_WIDTH = 2.0   # non-selected outlines (about half the above)
+# Outline thickness and handle size are in scene (image) units, so they scale
+# with the canvas as the user zooms in and out.
+LINE_WIDTH = 2.0
 
-COORDS_COLOR = QColor(255, 255, 0, 150)
-BASELINE_COLOR = QColor(0, 255, 255, 150)
+COORDS_COLOR = QColor(255, 255, 0)
+BASELINE_COLOR = QColor(0, 255, 255)
 REGION_COLOR = QColor(255, 100, 100, 180)
 SELECTED_COLOR = QColor("red")
 SELECTED_BASELINE_COLOR = QColor("lime")     # selected baseline highlight colour
@@ -39,13 +38,12 @@ BRUSH_SELECTED = QBrush(QColor(255, 0, 0, 40))
 BRUSH_HIGHLIGHT = QBrush(QColor(0, 120, 255, 60))     # text-mode line highlight
 HANDLE_BRUSH = QBrush(QColor("white"))
 HANDLE_PEN = QPen(QColor("red"), 2)
-HANDLE_SIZE = 8          # default vertex-handle size, in screen pixels
+HANDLE_SIZE = 8          # default vertex-handle size, in scene units
 
 
 def make_line_pen(color, width, style=Qt.PenStyle.SolidLine):
-    """Return a cosmetic pen whose width stays constant on screen at any zoom."""
+    """Return a pen whose width is in scene units, so it scales with the zoom."""
     pen = QPen(color, width)
-    pen.setCosmetic(True)
     pen.setStyle(style)
     return pen
 
@@ -116,11 +114,11 @@ class VertexHandle(QGraphicsEllipseItem):
     *on_release*  — callback fired when the mouse button is released.
     *closed*      — if True, first and last points are kept in sync
                     (for closed polygons — coords/regions, not baselines).
-    *size*        — diameter in screen pixels (handles ignore view transforms).
+    *size*        — diameter in scene units (scales with the canvas zoom).
     """
     def __init__(self, points_list, idx, path_item, on_release=None, closed=False,
                  size=HANDLE_SIZE):
-        # Centred rectangle of size × size, in screen pixels
+        # Centred rectangle of size × size, in scene units
         half = size / 2.0
         super().__init__(-half, -half, size, size)
         self.points_list = points_list
@@ -131,9 +129,6 @@ class VertexHandle(QGraphicsEllipseItem):
 
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemSendsGeometryChanges, True)
-        # Keep the handle the same size on screen regardless of the image
-        # resolution or zoom level (the position stays anchored to the vertex).
-        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
         self.setBrush(HANDLE_BRUSH)
         self.setPen(HANDLE_PEN)
         self.setZValue(10)
@@ -191,13 +186,12 @@ class AnnotationItem(QGraphicsPathItem):
     register as hits (polygons only respond to border clicks).
     """
     def __init__(self, path, data_obj, points_attr, line_width=LINE_WIDTH,
-                 unselected_width=UNSELECTED_LINE_WIDTH, parent=None):
+                 parent=None):
         super().__init__(path, parent)
         self.data_obj = data_obj
         self.points_attr = points_attr
         self._line_width = line_width
-        self._unselected_line_width = unselected_width
-        self._normal_pen = annotation_pen(points_attr, False, unselected_width)
+        self._normal_pen = annotation_pen(points_attr, False, line_width)
         self.setPen(self._normal_pen)
         self.setAcceptHoverEvents(True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
@@ -206,13 +200,10 @@ class AnnotationItem(QGraphicsPathItem):
         """Return the model list this item controls."""
         return getattr(self.data_obj, self.points_attr)
 
-    def set_line_widths(self, selected_width, unselected_width):
-        """Change the on-screen outline thicknesses (screen pixels)."""
-        self._line_width = selected_width
-        self._unselected_line_width = unselected_width
-        self._normal_pen = annotation_pen(self.points_attr, False,
-                                          unselected_width)
-        width = selected_width if self.isSelected() else unselected_width
+    def set_line_width(self, width):
+        """Change the outline thickness (in scene units)."""
+        self._line_width = width
+        self._normal_pen = annotation_pen(self.points_attr, False, width)
         self.setPen(annotation_pen(self.points_attr, self.isSelected(), width))
 
     def shape(self):
@@ -234,10 +225,10 @@ class AnnotationItem(QGraphicsPathItem):
         super().paint(painter, option, widget)
 
     def itemChange(self, change, value):
-        """Swap pen between normal and selected colour (and thickness)."""
+        """Swap pen between normal and selected colour."""
         if change == QGraphicsItem.GraphicsItemChange.ItemSelectedChange:
-            width = self._line_width if value else self._unselected_line_width
-            self.setPen(annotation_pen(self.points_attr, bool(value), width))
+            self.setPen(annotation_pen(self.points_attr, bool(value),
+                                      self._line_width))
         return super().itemChange(change, value)
 
 
@@ -250,13 +241,11 @@ class RegionItem(QGraphicsPathItem):
     A selectable path item for a text-region outline.
     Has a semi-transparent fill and responds to border clicks via shape().
     """
-    def __init__(self, path, region, line_width=LINE_WIDTH,
-                 unselected_width=UNSELECTED_LINE_WIDTH, parent=None):
+    def __init__(self, path, region, line_width=LINE_WIDTH, parent=None):
         super().__init__(path, parent)
         self.region = region
         self._line_width = line_width
-        self._unselected_line_width = unselected_width
-        self._normal_pen = region_pen(False, unselected_width)
+        self._normal_pen = region_pen(False, line_width)
         self.setPen(self._normal_pen)
         self.setBrush(BRUSH_REGION)
         self.setAcceptHoverEvents(True)
@@ -270,12 +259,10 @@ class RegionItem(QGraphicsPathItem):
     def points_list(self):
         return self.region.coords
 
-    def set_line_widths(self, selected_width, unselected_width):
-        """Change the on-screen outline thicknesses (screen pixels)."""
-        self._line_width = selected_width
-        self._unselected_line_width = unselected_width
-        self._normal_pen = region_pen(False, unselected_width)
-        width = selected_width if self.isSelected() else unselected_width
+    def set_line_width(self, width):
+        """Change the outline thickness (in scene units)."""
+        self._line_width = width
+        self._normal_pen = region_pen(False, width)
         self.setPen(region_pen(self.isSelected(), width))
 
     def paint(self, painter, option, widget=None):
@@ -286,8 +273,7 @@ class RegionItem(QGraphicsPathItem):
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemSelectedChange:
-            width = self._line_width if value else self._unselected_line_width
-            self.setPen(region_pen(bool(value), width))
+            self.setPen(region_pen(bool(value), self._line_width))
             self.setBrush(BRUSH_SELECTED if value else BRUSH_REGION)
         return super().itemChange(change, value)
 
@@ -336,9 +322,8 @@ class PageView(QGraphicsView):
         self._selected_attr = None    # "coords", "baseline", or "region" — tracks last-clicked attr type
         self._selected_obj = None     # currently selected data_obj (region or line), or None
         self.edit_mode = "segmentation"
-        self.handle_size = HANDLE_SIZE  # on-screen size of vertex handles / draw dots
-        self.line_width = LINE_WIDTH    # on-screen outline thickness (screen px)
-        self.unselected_line_width = UNSELECTED_LINE_WIDTH  # non-selected outlines
+        self.handle_size = HANDLE_SIZE  # size of vertex handles / draw dots (scene units)
+        self.line_width = LINE_WIDTH    # outline thickness (scene units)
 
         # Two-phase line drawing state (segmentation mode only)
         self._drawing_line = False
@@ -405,8 +390,7 @@ class PageView(QGraphicsView):
             # Region outline (only in segmentation mode)
             if self.edit_mode == "segmentation" and len(region.coords) >= 3:
                 rpath = points_to_path(region.coords)
-                ritem = RegionItem(rpath, region, self.line_width,
-                                   self.unselected_line_width)
+                ritem = RegionItem(rpath, region, self.line_width)
                 self._scene.addItem(ritem)
                 self._annotation_items.append(ritem)
 
@@ -416,8 +400,7 @@ class PageView(QGraphicsView):
                     if len(line.coords) >= 2:
                         lpath = points_to_path(line.coords)
                         litem = AnnotationItem(lpath, line, "coords",
-                                               self.line_width,
-                                               self.unselected_line_width)
+                                               self.line_width)
                         self._scene.addItem(litem)
                         self._annotation_items.append(litem)
                         # Place a number label at the top-left of the coords bbox
@@ -428,8 +411,7 @@ class PageView(QGraphicsView):
                     if len(line.baseline) >= 2:
                         bpath = points_to_path(line.baseline)
                         bitem = AnnotationItem(bpath, line, "baseline",
-                                               self.line_width,
-                                               self.unselected_line_width)
+                                               self.line_width)
                         self._scene.addItem(bitem)
                         self._annotation_items.append(bitem)
 
@@ -534,7 +516,7 @@ class PageView(QGraphicsView):
         self._vertex_handles.append(handle)
 
     def set_handle_size(self, size):
-        """Set the on-screen size of vertex handles / drawing dots (screen px)."""
+        """Set the size of vertex handles / drawing dots (in scene units)."""
         size = max(2, int(size))
         if size == self.handle_size:
             return
@@ -543,21 +525,18 @@ class PageView(QGraphicsView):
         if self._vertex_handles:
             self._show_handles(self._vertex_handles[0].path_item)
 
-    def set_line_widths(self, selected_width, unselected_width):
-        """Set on-screen outline thicknesses for selected / unselected items."""
-        selected_width = max(0.5, float(selected_width))
-        unselected_width = max(0.5, float(unselected_width))
-        if (selected_width == self.line_width
-                and unselected_width == self.unselected_line_width):
+    def set_line_width(self, width):
+        """Set the outline thickness (in scene units) for all items."""
+        width = max(0.5, float(width))
+        if width == self.line_width:
             return
-        self.line_width = selected_width
-        self.unselected_line_width = unselected_width
+        self.line_width = width
         # Update items already in the scene so the change applies at once
         for item in self._annotation_items:
-            item.set_line_widths(selected_width, unselected_width)
+            item.set_line_width(width)
         if self._text_highlight_item is not None:
             self._text_highlight_item.setPen(
-                make_line_pen(HIGHLIGHT_COLOR, selected_width)
+                make_line_pen(HIGHLIGHT_COLOR, width)
             )
 
     def _show_handles(self, annotation_item):
@@ -643,7 +622,6 @@ class PageView(QGraphicsView):
         h.setBrush(brush)
         h.setPen(QPen(QColor("red"), 2))
         h.setZValue(z)
-        h.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
         self._scene.addItem(h)
         self._draw_handles.append(h)
 

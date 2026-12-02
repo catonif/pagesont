@@ -699,13 +699,6 @@ class SettingsDialog(QDialog):
         self.line_width_spin.setSuffix(" px")
         self.line_width_spin.setValue(prefs.line_width)
 
-        self.unselected_line_width_spin = QDoubleSpinBox()
-        self.unselected_line_width_spin.setRange(0.5, 12.0)
-        self.unselected_line_width_spin.setDecimals(1)
-        self.unselected_line_width_spin.setSingleStep(0.5)
-        self.unselected_line_width_spin.setSuffix(" px")
-        self.unselected_line_width_spin.setValue(prefs.unselected_line_width)
-
         self.handle_size_spin = QSpinBox()
         self.handle_size_spin.setRange(4, 40)
         self.handle_size_spin.setSingleStep(1)
@@ -724,9 +717,8 @@ class SettingsDialog(QDialog):
         seg_form = QFormLayout()
         seg_form.addRow("Polygon simplify threshold:", self.tolerance_spin)
         seg_form.addRow("", self.simplify_on_open_check)
-        seg_form.addRow("Selected line thickness:", self.line_width_spin)
-        seg_form.addRow("Unselected line thickness:", self.unselected_line_width_spin)
-        seg_form.addRow("Vertex handle size:", self.handle_size_spin)
+        seg_form.addRow("Line thickness:", self.line_width_spin)
+        seg_form.addRow("Vertex handle / dot size:", self.handle_size_spin)
 
         text_header = QLabel("<b>Check text options</b>")
         text_form = QFormLayout()
@@ -765,7 +757,6 @@ class SettingsDialog(QDialog):
             save_text_folder=self.folder_edit.text().strip(),
             handle_size=self.handle_size_spin.value(),
             line_width=self.line_width_spin.value(),
-            unselected_line_width=self.unselected_line_width_spin.value(),
         )
 
 
@@ -801,8 +792,7 @@ class MainWindow(QMainWindow):
         self.properties.simplify_tolerance = self.prefs.simplify_tolerance
         self.properties.hide_duplicate_textedit = self.prefs.hide_duplicate_textedit
         self.page_view.set_handle_size(self.prefs.handle_size)
-        self.page_view.set_line_widths(self.prefs.line_width,
-                                       self.prefs.unselected_line_width)
+        self.page_view.set_line_width(self.prefs.line_width)
         # self.properties.normalisation = self.prefs.normalisation
         self.properties.prefs = self.prefs
         if self._mode == "text":
