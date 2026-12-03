@@ -7,9 +7,10 @@ and TextLine are actively used — Word and Glyph classes exist but are dead cod
 """
 
 from pathlib import Path
+import math
 import shapely
-from shapely.geometry import LineString, Polygon
-from shapely.ops import unary_union, nearest_points
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import unary_union, nearest_points, split as shapely_split
 import unicodedata
 import lxml.etree as ET
 
@@ -56,6 +57,226 @@ def stitch_polygons(pts_a, pts_b):
             cap_style='square'
         )
         return list(unary_union([ poly_a, poly_b, bridge ]).exterior.coords)
+
+
+# ---------------------------------------------------------------------------
+# Polygon splitting helpers (used by the split line / split region feature)
+# ---------------------------------------------------------------------------
+
+def _as_polygon(points):
+    """Build a non-empty, valid Polygon from *points*, or return None."""
+    if not points or len(points) < 3:
+        return None
+    poly = Polygon(points)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if poly.is_empty or poly.area <= 0:
+        return None
+    if poly.geom_type == "MultiPolygon":
+        poly = max(poly.geoms, key=lambda g: g.area)
+    return poly
+
+
+def _extend_cut_line(cut_points, polygon):
+    """
+    Extend an open cut polyline beyond *polygon*'s bounds.
+
+    A user usually draws the cut only across the polygon's interior.  Stretching
+    both ends along the first/last segment direction guarantees the line fully
+    crosses the polygon, which is what Shapely's split() requires.
+    """
+    cleaned = []
+    for p in cut_points or []:
+        xy = (float(p[0]), float(p[1]))
+        if not cleaned or xy != cleaned[-1]:
+            cleaned.append(xy)
+    if len(cleaned) < 2:
+        return None
+    if polygon is None:
+        return LineString(cleaned)
+
+    minx, miny, maxx, maxy = polygon.bounds
+    reach = math.hypot(maxx - minx, maxy - miny) * 2 + 1.0
+
+    x0, y0 = cleaned[0]
+    x1, y1 = cleaned[1]
+    dx, dy = x0 - x1, y0 - y1
+    norm = math.hypot(dx, dy) or 1.0
+    start = (x0 + dx / norm * reach, y0 + dy / norm * reach)
+
+    xn, yn = cleaned[-1]
+    xp, yp = cleaned[-2]
+    dx, dy = xn - xp, yn - yp
+    norm = math.hypot(dx, dy) or 1.0
+    end = (xn + dx / norm * reach, yn + dy / norm * reach)
+
+    return LineString([start] + cleaned + [end])
+
+
+def _line_parts(geom):
+    """Flatten a Shapely geometry into its LineString components."""
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == "LineString":
+        return [geom] if len(geom.coords) >= 2 else []
+    if hasattr(geom, "geoms"):
+        parts = []
+        for g in geom.geoms:
+            parts.extend(_line_parts(g))
+        return parts
+    return []
+
+
+def _polygon_parts(geom):
+    """Flatten a Shapely geometry into its non-empty Polygon components."""
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == "Polygon":
+        return [geom] if geom.area > 0 else []
+    if hasattr(geom, "geoms"):
+        parts = []
+        for g in geom.geoms:
+            parts.extend(_polygon_parts(g))
+        return parts
+    return []
+
+
+def _reading_order(geom):
+    """Sort key that puts the top-most (then left-most) piece first."""
+    c = geom.centroid
+    return (c.y, c.x)
+
+
+def split_polygon(pts, cut_pts):
+    """
+    Split a polygon outline *pts* along the open cut polyline *cut_pts*.
+
+    Returns two closed coordinate lists in reading order (top/left first), or
+    None when the cut does not divide the polygon into exactly two pieces.
+    """
+    poly = _as_polygon(pts)
+    if poly is None:
+        return None
+    cutter = _extend_cut_line(cut_pts, poly)
+    if cutter is None:
+        return None
+    try:
+        result = shapely_split(poly, cutter)
+    except Exception:
+        return None
+    parts = _polygon_parts(result)
+    if len(parts) != 2:
+        return None
+    parts.sort(key=_reading_order)
+    halves = []
+    for part in parts:
+        coords = list(part.exterior.coords)
+        if coords[0] != coords[-1]:
+            coords.append(coords[0])
+        halves.append(coords)
+    return halves[0], halves[1]
+
+
+def clip_baseline(baseline, coords_a, coords_b, cut_pts=None):
+    """
+    Split an open baseline polyline into the pieces belonging to two halves.
+
+    When *cut_pts* is supplied the baseline is split by the same extended cut;
+    each resulting piece is assigned to the half polygon that contains its
+    midpoint (falling back to the nearest half).  Returns
+    ``(baseline_a, baseline_b)``.
+    """
+    if not baseline or len(baseline) < 2:
+        return [], []
+    poly_a = _as_polygon(coords_a)
+    poly_b = _as_polygon(coords_b)
+    if poly_a is None or poly_b is None:
+        return list(baseline), []
+    halves = [poly_a, poly_b]
+
+    ref = LineString(baseline)
+    pieces = [ref]
+    if cut_pts:
+        cutter = _extend_cut_line(cut_pts, poly_a.union(poly_b))
+        if cutter is not None:
+            try:
+                pieces = _line_parts(shapely_split(ref, cutter)) or [ref]
+            except Exception:
+                pieces = [ref]
+
+    buckets = [[], []]
+    for piece in pieces:
+        rep = piece.interpolate(0.5, normalized=True)
+        target = None
+        for i, half in enumerate(halves):
+            if half.covers(rep):
+                target = i
+                break
+        if target is None:
+            target = min(range(2), key=lambda i: halves[i].distance(rep))
+        buckets[target].append(piece)
+
+    def combine(parts):
+        parts.sort(key=lambda g: ref.project(g.interpolate(0.5, normalized=True)))
+        points = []
+        for part in parts:
+            coords = list(part.coords)
+            if points and points[-1] == coords[0]:
+                coords = coords[1:]
+            points.extend(coords)
+        return points
+
+    return combine(buckets[0]), combine(buckets[1])
+
+
+def split_line_geometry(line, cut_pts):
+    """
+    Split *line*'s coords and baseline along *cut_pts*.
+
+    Returns ``[(coords_a, baseline_a), (coords_b, baseline_b)]`` in reading
+    order, or None when the cut does not divide the coords polygon in two.
+    """
+    halves = split_polygon(line.coords, cut_pts)
+    if halves is None:
+        return None
+    coords_a, coords_b = halves
+    baseline_a, baseline_b = clip_baseline(
+        line.baseline, coords_a, coords_b, cut_pts
+    )
+    return [(coords_a, baseline_a), (coords_b, baseline_b)]
+
+
+def line_belongs_to_half(line, coords_a, coords_b):
+    """
+    Return 0 or 1 for the half polygon that *line* geometrically belongs to.
+
+    The line whose coords overlap a half the most wins; when a line does not
+    overlap either half its representative point (or nearest half) decides.
+    """
+    poly_a = _as_polygon(coords_a)
+    poly_b = _as_polygon(coords_b)
+    line_poly = _as_polygon(line.coords)
+    if line_poly is not None and poly_a is not None and poly_b is not None:
+        area_a = line_poly.intersection(poly_a).area
+        area_b = line_poly.intersection(poly_b).area
+        if area_a or area_b:
+            return 0 if area_a >= area_b else 1
+        rep = line_poly.representative_point()
+    else:
+        src = line.coords or line.baseline
+        if not src:
+            return 0
+        rep = Point(src[len(src) // 2])
+
+    halves = [poly_a, poly_b]
+    for i, half in enumerate(halves):
+        if half is not None and half.covers(rep):
+            return i
+    if halves[0] is None:
+        return 1
+    if halves[1] is None:
+        return 0
+    return 0 if halves[0].distance(rep) <= halves[1].distance(rep) else 1
 
 
 # ---------------------------------------------------------------------------

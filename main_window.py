@@ -29,7 +29,10 @@ from PyQt6.QtGui import QStandardItemModel, QStandardItem
 
 from page_model import PageDocument, PageRegion, PageTextLine
 from page_view import PageView
-from page_model import format_points, parse_points, clean_points
+from page_model import (
+    format_points, parse_points, clean_points,
+    split_polygon, split_line_geometry, line_belongs_to_half,
+)
 from preferences import load_preferences, save_preferences, Preferences, config_path
 
 
@@ -78,6 +81,9 @@ BTN_ICON_DELETEREGION = BTN_ICON_DELETELINE
 BTN_TEXT_DELETEREGION = "Delete region (Ctrl+Shift+K)"
 BTN_ICON_CLEANREGIONS = QIcon(str(ICON_DIR / "mop.svg"))
 BTN_TEXT_CLEANREGIONS = "Delete all empty regions"
+BTN_ICON_SPLIT = QIcon(str(ICON_DIR / "content_cut.svg"))
+BTN_TEXT_SPLITLINE = "Split line"
+BTN_TEXT_SPLITREGION = "Split region"
 
 # ======================================================================
 # PropertiesPanel — right-side sidebar
@@ -111,6 +117,8 @@ class PropertiesPanel(QWidget):
     new_line_requested = pyqtSignal(object)
     new_region_requested = pyqtSignal()
     clean_regions_requested = pyqtSignal()
+    split_line_requested = pyqtSignal(object)
+    split_region_requested = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -489,6 +497,12 @@ class PropertiesPanel(QWidget):
             BTN_ICON_SIMPLIFY
         ))
 
+        self.buttons_layout.addWidget(create_button(
+            lambda: self.split_region_requested.emit(region),
+            BTN_TEXT_SPLITREGION,
+            BTN_ICON_SPLIT
+        ))
+
         move_widget = QWidget()
         move_layout = QHBoxLayout(move_widget)
         move_layout.setContentsMargins(0, 0, 0, 0)
@@ -538,6 +552,12 @@ class PropertiesPanel(QWidget):
             lambda: self._clean_coords(line.coords),
             BTN_TEXT_SIMPLIFY,
             BTN_ICON_SIMPLIFY
+        ))
+
+        self.buttons_layout.addWidget(create_button(
+            lambda: self.split_line_requested.emit(line),
+            BTN_TEXT_SPLITLINE,
+            BTN_ICON_SPLIT
         ))
 
         self.buttons_layout.addWidget(create_button(
@@ -773,6 +793,7 @@ class MainWindow(QMainWindow):
 
         self.doc = PageDocument()
         self._current_obj = None
+        self._split_target = None
         self._update_title()
 
         # Load preferences from a config file in the cwd if present
@@ -986,8 +1007,12 @@ class MainWindow(QMainWindow):
         self.properties.new_line_requested.connect(self._on_new_line_requested)
         self.properties.new_region_requested.connect(self._on_new_region_requested)
         self.properties.clean_regions_requested.connect(self._on_clean_regions_requested)
+        self.properties.split_line_requested.connect(self._on_split_line_requested)
+        self.properties.split_region_requested.connect(self._on_split_region_requested)
         self.page_view.line_drawn.connect(self._on_line_drawn)
         self.page_view.region_drawn.connect(self._on_region_drawn)
+        self.page_view.cut_drawn.connect(self._on_cut_drawn)
+        self.page_view.drawing_cancelled.connect(self._on_drawing_cancelled)
         self.page_view.clean_requested.connect(self._on_clean_requested)
         self.page_view.new_line_requested.connect(self._on_new_line_requested_view)
         self.page_view.new_region_requested.connect(self._on_new_region_requested)
@@ -1347,6 +1372,84 @@ class MainWindow(QMainWindow):
                 cleaned += 1
                 self._on_delete_region(region)
         self.statusBar().showMessage(f"Deleted {cleaned} region{"s" if cleaned != 1 else ""}.", 3000)
+
+    def _on_split_line_requested(self, line):
+        """Start drawing a cut line to split *line* into two lines."""
+        self._split_target = line
+        self.page_view.start_drawing_cut()
+
+    def _on_split_region_requested(self, region):
+        """Start drawing a cut line to split *region* into two regions."""
+        self._split_target = region
+        self.page_view.start_drawing_cut()
+
+    def _on_cut_drawn(self, cut_points):
+        """Apply the drawn cut to the pending split target."""
+        target = self._split_target
+        self._split_target = None
+        if isinstance(target, PageTextLine):
+            self._split_line_at(target, cut_points)
+        elif isinstance(target, PageRegion):
+            self._split_region_at(target, cut_points)
+
+    def _on_drawing_cancelled(self):
+        """Forget a pending split target when drawing is aborted."""
+        self._split_target = None
+
+    def _split_line_at(self, line, cut_points):
+        region = self._region_for_line(line, self.doc.regions)
+        if region is None:
+            return
+        halves = split_line_geometry(line, cut_points)
+        if halves is None:
+            self.statusBar().showMessage(
+                "The cut line does not divide this line in two.", 4000
+            )
+            return
+        idx = region.lines.index(line)
+        new_lines = []
+        for i, (coords, baseline) in enumerate(halves):
+            new_line = PageTextLine()
+            new_line.id = f"_{uuid.uuid4()}"
+            new_line.coords = coords
+            new_line.baseline = baseline
+            # Keep the original text on the first half; there is no reliable
+            # way to split OCR text geometrically.
+            new_line.text = line.text if i == 0 else ""
+            new_lines.append(new_line)
+        region.lines[idx:idx + 1] = new_lines
+        self._refresh_for(new_lines[0])
+        self.statusBar().showMessage("Line split in two.", 3000)
+
+    def _split_region_at(self, region, cut_points):
+        if region not in self.doc.regions:
+            return
+        halves = split_polygon(region.coords, cut_points)
+        if halves is None:
+            self.statusBar().showMessage(
+                "The cut line does not divide this region in two.", 4000
+            )
+            return
+        coords_a, coords_b = halves
+        lines_a, lines_b = [], []
+        for line in region.lines:
+            target = (lines_a if line_belongs_to_half(line, coords_a, coords_b) == 0
+                      else lines_b)
+            target.append(line)
+
+        # Keep the existing region for the first half and create a companion
+        # region for the second half, right after it.
+        region.coords = coords_a
+        region.lines = lines_a
+        new_region = PageRegion()
+        new_region.id = f"_{uuid.uuid4()}"
+        new_region.type = region.type
+        new_region.coords = coords_b
+        new_region.lines = lines_b
+        idx = self.doc.regions.index(region)
+        self.doc.regions.insert(idx + 1, new_region)
+        self._refresh_for(region)
+        self.statusBar().showMessage("Region split in two.", 3000)
 
     def _on_region_drawn(self, coords):
         """Callback from PageView when the user finishes drawing a new region."""

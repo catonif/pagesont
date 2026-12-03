@@ -21,7 +21,9 @@ Edit region polygons, line coordinates, and baselines on top of the page image.
 - **M** — merge nearby points on selected item
 - **N** — start drawing a new line (click to place coords, right-click/Enter to close; then place 2 baseline points)
 
-Sidebar buttons: merge lines, reorder, delete, new line.
+Sidebar buttons: merge lines, reorder, delete, new line, split line/region.
+A split is performed by drawing a cut line across the selected item (click to
+add points, right-click/Enter to apply, Escape to cancel).
 
 ![image](https://catonif.github.io/demo/pagesont/segmentation.png)
 

@@ -291,12 +291,16 @@ class PageView(QGraphicsView):
     selection_changed(data_obj)  — emitted when the user clicks an item
     handle_released(data_obj)    — emitted after a vertex drag or delete
     line_drawn(coords, baseline) — emitted when the two-phase drawing finishes
+    region_drawn(coords)         — emitted when a new region polygon is finished
+    cut_drawn(cut_points)        — emitted when a split cut line is finished
     """
 
     selection_changed = pyqtSignal(object)
     handle_released = pyqtSignal(object)
     line_drawn = pyqtSignal(object, object)  # coords, baseline
     region_drawn = pyqtSignal(object)        # coords
+    cut_drawn = pyqtSignal(object)           # open cut polyline points
+    drawing_cancelled = pyqtSignal()         # drawing aborted (Escape / empty)
     clean_requested = pyqtSignal(object)     # data_obj whose points to clean
     new_line_requested = pyqtSignal()
     new_region_requested = pyqtSignal()
@@ -328,7 +332,8 @@ class PageView(QGraphicsView):
         # Two-phase line drawing state (segmentation mode only)
         self._drawing_line = False
         self._drawing_region = False
-        self._draw_phase = None       # "coords" or "baseline"
+        self._drawing_cut = False
+        self._draw_phase = None       # "coords", "baseline", or "cut"
         self._draw_coords = []
         self._draw_baseline = []
         self._draw_coords_item = None
@@ -571,6 +576,7 @@ class PageView(QGraphicsView):
         """Enter drawing mode: first phase collects coords, second phase baseline."""
         self._drawing_line = True
         self._drawing_region = False
+        self._drawing_cut = False
         self._draw_phase = "coords"
         self._draw_coords = []
         self._draw_baseline = []
@@ -583,6 +589,7 @@ class PageView(QGraphicsView):
         """Enter drawing mode for a new region: collect the polygon coords only."""
         self._drawing_line = True
         self._drawing_region = True
+        self._drawing_cut = False
         self._draw_phase = "coords"
         self._draw_coords = []
         self._draw_baseline = []
@@ -591,16 +598,36 @@ class PageView(QGraphicsView):
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.status_message.emit("Adding new region: click to draw region, right-click or press the Enter key to close polygon.", 0)
 
+    def start_drawing_cut(self):
+        """Enter drawing mode for a split cut line (an open polyline)."""
+        self._drawing_line = True
+        self._drawing_region = False
+        self._drawing_cut = True
+        self._draw_phase = "cut"
+        self._draw_coords = []
+        self._draw_baseline = []
+        self._remove_handles()
+        self._clean_draw_items()
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.status_message.emit(
+            "Drawing cut line: click to add points, right-click or press Enter to apply, Escape to cancel.",
+            0,
+        )
+
     def cancel_drawing(self):
         """Abort drawing and reset state."""
+        was_drawing = self._drawing_line
         self._drawing_line = False
         self._drawing_region = False
+        self._drawing_cut = False
         self._draw_phase = None
         self._draw_coords = []
         self._draw_baseline = []
         self._clean_draw_items()
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.status_message.emit("", 0)
+        if was_drawing:
+            self.drawing_cancelled.emit()
 
     def _clean_draw_items(self):
         """Remove temporary preview items for the current drawing phase."""
@@ -633,9 +660,13 @@ class PageView(QGraphicsView):
             if self._draw_phase == "baseline" and len(self._draw_coords) >= 3:
                 path.closeSubpath()
             item = QGraphicsPathItem(path)
-            pen = make_line_pen(QColor("lime"), self.line_width)
-            if self._draw_phase == "coords":
-                pen.setStyle(Qt.PenStyle.DashLine)
+            if self._drawing_cut:
+                pen = make_line_pen(QColor("magenta"), self.line_width)
+                pen.setStyle(Qt.PenStyle.DashDotLine)
+            else:
+                pen = make_line_pen(QColor("lime"), self.line_width)
+                if self._draw_phase == "coords":
+                    pen.setStyle(Qt.PenStyle.DashLine)
             item.setPen(pen)
             item.setZValue(20)
             self._scene.addItem(item)
@@ -655,12 +686,30 @@ class PageView(QGraphicsView):
 
     def _confirm_draw_coords(self):
         """Close the polygon (first point = last point) and finish the coords phase."""
+        if self._drawing_cut:
+            self._finish_draw_cut()
+            return
         if self._draw_coords and self._draw_coords[0] != self._draw_coords[-1]:
             self._draw_coords.append(self._draw_coords[0])
         if self._drawing_region:
             self._finish_draw_region()
         else:
             self._finish_draw_coords()
+
+    def _finish_draw_cut(self):
+        """Finish drawing: emit cut_drawn with the open cut polyline points."""
+        if len(self._draw_coords) < 2:
+            self.cancel_drawing()
+            return
+        self._drawing_line = False
+        self._drawing_cut = False
+        self._draw_phase = None
+        self._clean_draw_items()
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        points = list(self._draw_coords)
+        self._draw_coords = []
+        self._draw_baseline = []
+        self.cut_drawn.emit(points)
 
     def _finish_draw_region(self):
         """Finish drawing a region: emit region_drawn signal with its coords."""
@@ -747,10 +796,12 @@ class PageView(QGraphicsView):
                     self._confirm_draw_coords()
                 elif self._draw_phase == "baseline":
                     self._finish_draw_baseline()
+                elif self._draw_phase == "cut":
+                    self._finish_draw_cut()
             elif key == Qt.Key.Key_Escape:
                 self.cancel_drawing()
             elif key == Qt.Key.Key_Backspace:
-                if self._draw_phase == "coords" and self._draw_coords:
+                if self._draw_phase in ("coords", "cut") and self._draw_coords:
                     self._draw_coords.pop()
                     self._update_draw_display()
                 elif self._draw_phase == "baseline" and self._draw_baseline:
@@ -1111,7 +1162,7 @@ class PageView(QGraphicsView):
         # --- Phase 1: two-phase line drawing ---
         if self._drawing_line:
             if event.button() == Qt.MouseButton.LeftButton:
-                if self._draw_phase == "coords":
+                if self._draw_phase in ("coords", "cut"):
                     self._draw_coords.append((scene_pos.x(), scene_pos.y()))
                     self._update_draw_display()
                 elif self._draw_phase == "baseline":
@@ -1124,6 +1175,8 @@ class PageView(QGraphicsView):
                     self._confirm_draw_coords()
                 elif self._draw_phase == "baseline":
                     self._finish_draw_baseline()
+                elif self._draw_phase == "cut":
+                    self._finish_draw_cut()
             return
 
         # --- Text mode: click-detection for nearest line ---
